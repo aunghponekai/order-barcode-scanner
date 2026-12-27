@@ -44,8 +44,6 @@ input {
 .camera-controls {display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
 .camera-controls button {margin:0}
 .camera-controls .wide {grid-column:1/-1}
-#ocrText {min-height:90px;margin-top:8px}
-.small-note {font-size:13px;color:#64748b;line-height:1.45}
 #status {
   padding:13px;
   background:#f1f5f9;
@@ -100,17 +98,11 @@ Online Shopping Purchasing Tracker
     <input id="zoomSlider" type="range" min="1" max="3" step="0.1" value="1" oninput="applyZoom(this.value)">
   </label>
 </div>
-<p class="small-note">အာရုံစိုက်ရန် Camera ပုံပေါ်ကို တစ်ချက်နှိပ်ပါ။ Barcode မဖတ်နိုင်ပါက READ LABEL TEXT ကိုနှိပ်ပြီး Order Number ကို OCR ဖြင့်ဖတ်နိုင်ပါတယ်။</p>
-<label>OCR Text (စာသား)</label>
-<textarea id="ocrText" placeholder="Detected label text will appear here..."></textarea>
 
 <h3>Scanned Barcode</h3>
 <input id="barcode" placeholder="Scan or enter Barcode">
 
-<button onclick="searchOrder()">🔍 SEARCH ORDER</button>
-
-<div id="status">Waiting for barcode...</div>
-<div id="results"></div>
+<div id="status">Waiting for barcode... Scan a barcode to return it automatically to Purchasing Tracker.</div>
 </div>
 
 <script>
@@ -122,6 +114,7 @@ let requestTimer = null;
 let flashOn = false;
 let currentTrack = null;
 let zoomValue = null;
+let barcodeReturnStarted = false;
 
 
 async function startScanner() {
@@ -143,39 +136,7 @@ async function startScanner() {
       async (text) => {
         document.getElementById("barcode").value = text;
         await stopScanner();
-        const params = new URLSearchParams(window.location.search);
-        if (params.get("returnToDashboard") === "1") {
-          setStatus("Barcode detected: " + text + ". Sending to Purchasing Tracker...");
-          // Send the barcode directly to the already-open Purchasing Tracker tab.
-          // Do not navigate this scanner tab to Apps Script: that can open a Drive error page
-          // and prevent the scanner tab from closing after the original tab has received data.
-          let sent = false;
-          try {
-            if (window.opener && !window.opener.closed) {
-              window.opener.postMessage(
-                {type:"PURCHASING_TRACKER_BARCODE", barcode:text},
-                "*"
-              );
-              sent = true;
-            }
-          } catch (e) {}
-          if (sent) {
-            setStatus("Barcode returned to Purchasing Tracker. Closing scanner tab...");
-            setTimeout(() => {
-              window.close();
-              // Some mobile browsers block script-closing tabs. Keep a clear fallback message.
-              setTimeout(() => {
-                if (!window.closed) {
-                  setStatus("Barcode sent successfully. Please close this scanner tab to return to Purchasing Tracker.");
-                }
-              }, 700);
-            }, 450);
-          } else {
-            setStatus("Barcode scanned, but the original Purchasing Tracker tab could not be reached. Keep this code and return to the dashboard.");
-          }
-        } else {
-          setStatus("Barcode detected. You can search or read label text.");
-        }
+        returnBarcodeToDashboard(text);
       },
       () => {}
     );
@@ -275,29 +236,93 @@ async function readTextFromCamera() {
     setStatus("Open the camera and point it at the shipping label first.");
     return;
   }
+  if (barcodeReturnStarted) return;
   const canvas = document.createElement("canvas");
   canvas.width = video.videoWidth;
   canvas.height = video.videoHeight;
-  canvas.getContext("2d").drawImage(video,0,0,canvas.width,canvas.height);
-  setStatus("Reading label text with OCR. Please wait...");
+  const context = canvas.getContext("2d");
+  context.drawImage(video, 0, 0, canvas.width, canvas.height);
+  setStatus("OCR reading label text... Please wait.");
   try {
     const result = await Tesseract.recognize(canvas, "eng", {
       logger: m => {
-        if (m.status === "recognizing text") setStatus("OCR reading... " + Math.round((m.progress || 0)*100) + "%");
+        if (m.status === "recognizing text") {
+          setStatus("OCR reading... " + Math.round((m.progress || 0) * 100) + "%");
+        }
       }
     });
     const text = (result.data && result.data.text || "").trim();
-    document.getElementById("ocrText").value = text;
     const candidates = text.match(/\d{8,25}/g) || [];
-    if (candidates.length) {
-      const preferred = candidates.find(n => /order/i.test(text.slice(Math.max(0,text.indexOf(n)-60),text.indexOf(n)))) || candidates.sort((a,b)=>b.length-a.length)[0];
-      document.getElementById("barcode").value = preferred;
-      setStatus("OCR found a possible order number: " + preferred + ". Check it, then Search Order.");
-    } else {
-      setStatus("Text was read, but no long number was detected. Copy the correct number from OCR Text into the barcode field.");
+    if (!candidates.length) {
+      setStatus("OCR completed, but no order number was detected. Adjust the label and try again.");
+      return;
     }
-  } catch(e) {
-    setStatus("OCR failed: " + e.message);
+    const preferred = candidates.find(n => /order/i.test(text.slice(Math.max(0, text.indexOf(n) - 60), text.indexOf(n))))
+      || candidates.sort((a, b) => b.length - a.length)[0];
+    document.getElementById("barcode").value = preferred;
+    setStatus("Order number detected by OCR: " + preferred + ". Returning to Purchasing Tracker...");
+    await stopScanner();
+    returnBarcodeToDashboard(preferred);
+  } catch (e) {
+    setStatus("OCR failed: " + (e && e.message ? e.message : e));
+  }
+}
+
+async function stopScanner() {
+  if (!scanner) return;
+  try {
+    if (scanner.isScanning) await scanner.stop();
+    await scanner.clear();
+  } catch (e) {
+    // Continue returning the barcode even if camera shutdown fails.
+  } finally {
+    scanner = null;
+    if (currentTrack) {
+      try { currentTrack.stop(); } catch (e) {}
+      currentTrack = null;
+    }
+  }
+}
+
+function returnBarcodeToDashboard(value) {
+  const barcode = String(value || "").trim();
+  if (!barcode || barcodeReturnStarted) return;
+
+  barcodeReturnStarted = true;
+  document.getElementById("barcode").value = barcode;
+  setStatus("Barcode detected: " + barcode + ". Sending to Purchasing Tracker...");
+
+  // The dashboard is already open in the parent tab. Send the barcode there.
+  // IMPORTANT: Never redirect this scanner tab to the Apps Script URL.
+  // The previous redirect fallback caused the Google Drive "unable to open file" page.
+  let sent = false;
+  try {
+    if (window.opener && !window.opener.closed) {
+      window.opener.postMessage(
+        { type: "PURCHASING_TRACKER_BARCODE", barcode: barcode },
+        "*"
+      );
+      sent = true;
+    }
+  } catch (e) {
+    sent = false;
+  }
+
+  if (sent) {
+    setStatus("Barcode sent to Purchasing Tracker. Closing scanner...");
+    // Give the parent tab a moment to receive and process the message.
+    setTimeout(() => {
+      window.close();
+
+      // Some mobile browsers block window.close(); do not navigate away.
+      setTimeout(() => {
+        if (!window.closed) {
+          setStatus("Barcode sent successfully. Please close this scanner tab and return to Purchasing Tracker.");
+        }
+      }, 700);
+    }, 350);
+  } else {
+    setStatus("Could not reach the original Purchasing Tracker tab. Barcode: " + barcode + ". Please copy it and return to the dashboard.");
   }
 }
 
@@ -305,94 +330,6 @@ function setStatus(message) {
   document.getElementById("status").textContent = message;
 }
 
-function searchOrder() {
-  const barcode = document.getElementById("barcode").value.trim();
-
-  if (!barcode) {
-    setStatus("Please enter or scan a barcode.");
-    return;
-  }
-
-  document.getElementById("results").replaceChildren();
-  setStatus("Searching Google Sheets...");
-
-  if (requestTimer) clearTimeout(requestTimer);
-
-  const old = document.getElementById("api-script");
-  if (old) old.remove();
-
-  window.orderSearchCallback = function(data) {
-    clearTimeout(requestTimer);
-
-    if (!data.success) {
-      setStatus(data.message || "Order not found.");
-      return;
-    }
-
-    setStatus("Order found - Row " + data.row);
-    showResults(data);
-    
-  };
-
-  const script = document.createElement("script");
-  script.id = "api-script";
-
-  script.onerror = function() {
-    clearTimeout(requestTimer);
-    setStatus("Connection failed. Check Google login and Web App access.");
-  };
-
-  script.src = API_URL +
-    "?barcode=" + encodeURIComponent(barcode) +
-    "&callback=orderSearchCallback&_=" + Date.now();
-
-  document.body.appendChild(script);
-
-  requestTimer = setTimeout(() => {
-    setStatus("Request timed out. Check Web App permission.");
-    script.remove();
-  }, 20000);
-}
-
-function showResults(data) {
-  const container = document.getElementById("results");
-  container.replaceChildren();
-
-  const card = document.createElement("div");
-  card.className = "result-card";
-
-  const heading = document.createElement("h3");
-  heading.textContent = "📦 ORDER DETAILS";
-  card.appendChild(heading);
-
-  data.data.forEach(item => {
-    const row = document.createElement("div");
-    row.className = "result-row";
-
-    const label = document.createElement("strong");
-    label.textContent = item.label;
-
-    const value = document.createElement("span");
-    value.textContent = item.value;
-
-    row.append(label, value);
-    card.appendChild(row);
-  });
-
-  container.appendChild(card);
-  const goButton = document.createElement("button");
-  goButton.textContent = "📊 GO TO ROW " + data.row;
-
-  goButton.style.background = "#188038";
-
-  goButton.onclick = function() {
-    if (data.rowUrl) {
-      window.open(data.rowUrl, "_blank");
-    }
-  };
-
-  container.appendChild(goButton);
-}
 </script>
 </body>
 </html>
